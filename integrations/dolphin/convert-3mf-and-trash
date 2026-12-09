@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# Dolphin context-menu helper: convert -> conservatively merge ZMOD integration
+# -> validate (especially HueForge) -> trash original ONLY on success.
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+converter="$script_dir/../../bambu2ad5x.py"
+merger="$script_dir/ad5x_merge_process.py"
+preset="${AD5X_PROCESS_PRESET:-}"
+trash_original="${AD5X_TRASH_ORIGINAL:-0}"
+
+for dependency in python3 kdialog gio notify-send; do
+    if ! command -v "$dependency" >/dev/null 2>&1; then
+        echo "Missing dependency: $dependency" >&2
+        if command -v kdialog >/dev/null 2>&1; then
+            kdialog --error "Missing dependency: $dependency"
+        elif command -v notify-send >/dev/null 2>&1; then
+            notify-send -u critical "AD5X conversion" "Missing: $dependency"
+        fi
+        exit 1
+    fi
+done
+
+if [[ -n "$preset" && ! -f "$preset" ]]; then
+    kdialog --error "Process preset not found: $preset"
+    exit 1
+fi
+
+for required in "$converter" "$merger"; do
+    if [[ ! -f "$required" ]]; then
+        notify-send -u critical 'AD5X conversion error' "Missing file: $required"
+        exit 1
+    fi
+done
+
+log_dir="${XDG_CACHE_HOME:-$HOME/.cache}/3MF-to-AD5X"
+mkdir -p -- "$log_dir" || exit 1
+log="$(mktemp "$log_dir/conversion-XXXXXXXX.log")" || exit 1
+
+qdbus_bin="$(command -v qdbus6 ||
+    command -v qdbus-qt6 ||
+    command -v qdbus ||
+    command -v qdbus-qt5)"
+
+if [[ -z "$qdbus_bin" && -x /usr/lib/qt6/bin/qdbus ]]; then
+    qdbus_bin=/usr/lib/qt6/bin/qdbus
+fi
+
+if [[ -z "$qdbus_bin" ]]; then
+    kdialog --error "Missing qdbus. Install the Qt D-Bus utilities."
+    exit 1
+fi
+
+progress_open() {
+    dialog="$(kdialog --title "3MF-to-AD5X" \
+        --progressbar "Preparing conversion..." 100)"
+}
+
+progress_update() {
+    [[ -n "$dialog" ]] || return 0
+    "$qdbus_bin" $dialog Set "" value "$1" >/dev/null 2>&1 || true
+    "$qdbus_bin" $dialog setLabelText "$2" >/dev/null 2>&1 || true
+}
+
+progress_close() {
+    [[ -n "$dialog" ]] || return 0
+    "$qdbus_bin" $dialog close >/dev/null 2>&1 || true
+    dialog=""
+}
+
+run_converter() {
+    python3 -u "$converter" "$src" -o "$output" --progress 2>&1 |
+    while IFS= read -r line; do
+        printf '%s\n' "$line"
+
+        if [[ "$line" == AD5X_PROGRESS\|* ]]; then
+            IFS='|' read -r marker percent message <<< "$line"
+
+            if [[ "$percent" =~ ^[0-9]+$ ]]; then
+                scaled=$((percent * 75 / 100))
+                progress_update "$scaled" "$message"
+            fi
+        fi
+    done
+
+    local result=${PIPESTATUS[0]}
+    return "$result"
+}
+
+dialog=""
+trap progress_close EXIT
+
+for src in "$@"; do
+    [[ -f "$src" && "${src,,}" == *.3mf ]] || continue
+
+    # Name-based guard is cheap; the converter also inspects source metadata.
+    [[ "${src,,}" == *_ad5x.3mf ]] && continue
+    output="${src%.*}_AD5X.3mf"
+
+    if [[ -e "$output" ]]; then
+        notify-send 'AD5X conversion skipped' "Output already exists: $(basename "$output")"
+        continue
+    fi
+
+    progress_open
+    progress_update 0 "Converting $(basename "$src")"
+
+    # This pipeline does NOT use --fill-missing-defaults. Author process wins.
+    if {
+        printf '\n=== Input: %s ===\n' "$src"
+        run_converter &&
+        [[ -s "$output" ]] &&
+        progress_update 75 "Applying local process settings..." &&
+        { [[ -z "$preset" ]] ||
+            python3 "$merger" "$output" --preset "$preset"; } &&
+        progress_update 90 "Validating archive and HueForge settings..." &&
+        python3 - "$src" "$output" <<'PY'
+import json
+import sys
+import zipfile
+from pathlib import Path
+
+source_path, converted_path = map(Path, sys.argv[1:])
+SETTINGS = 'Metadata/project_settings.config'
+SCHEDULE = 'Metadata/custom_gcode_per_layer.xml'
+
+with zipfile.ZipFile(converted_path) as dst:
+    bad = dst.testzip()
+    if bad:
+        raise ValueError(f'Corrupt converted 3MF member: {bad}')
+    cfg = json.loads(dst.read(SETTINGS))
+    if 'AD5X' not in str(cfg.get('printer_model', '')):
+        raise ValueError('Converted project does not select the AD5X')
+
+    with zipfile.ZipFile(source_path) as src:
+        if SETTINGS not in src.namelist():
+            print('AD5X archive valid; source has no Orca/Bambu settings to compare')
+            sys.exit(0)
+        source_cfg = json.loads(src.read(SETTINGS))
+        source_schedule = src.read(SCHEDULE) if SCHEDULE in src.namelist() else b''
+        has_tool_changes = any(marker in source_schedule.lower() for marker in
+                               (b'tool_change', b'change_filament', b'm600'))
+        try:
+            thin_layers = float(source_cfg.get('layer_height', 1)) <= 0.12
+        except (ValueError, TypeError):
+            thin_layers = False
+        try:
+            full_infill = float(str(source_cfg.get('sparse_infill_density', '0')).rstrip('%')) >= 99
+        except (ValueError, TypeError):
+            full_infill = False
+        hueforge_like = has_tool_changes or (thin_layers and full_infill)
+        if hueforge_like:
+            protected = ('layer_height', 'initial_layer_print_height',
+                         'sparse_infill_density', 'bottom_shell_layers', 'wall_loops',
+                         'wall_generator', 'enable_support', 'enable_prime_tower',
+                         'sparse_infill_pattern', 'support_on_build_plate_only',
+                         'support_threshold_angle')
+            for key in protected:
+                if key in source_cfg and cfg.get(key) != source_cfg[key]:
+                    raise ValueError(f'HueForge safety check failed: {key} changed '
+                                     f'from {source_cfg[key]!r} to {cfg.get(key)!r}')
+            if has_tool_changes:
+                if SCHEDULE not in dst.namelist() or dst.read(SCHEDULE) != source_schedule:
+                    raise ValueError('HueForge safety check failed: color-change schedule was modified')
+                a = source_cfg.get('filament_colour', [])
+                b = cfg.get('filament_colour', [])
+                if not isinstance(a, list) or not isinstance(b, list) or a != b:
+                    raise ValueError('HueForge safety check failed: filament color slots were changed')
+            print('HueForge settings and color schedule validated')
+        else:
+            print('AD5X archive valid; no HueForge-specific safety checks needed')
+PY
+    } >> "$log" 2>&1; then
+        if [[ "$trash_original" != 1 ]]; then
+            progress_update 100 "Conversion successful!"
+            notify-send 'AD5X conversion complete' \
+                "$(basename "$output") saved. Original preserved."
+            progress_close
+            continue
+        fi
+
+        progress_update 98 "Moving original to Trash..."
+        if gio trash -- "$src"; then
+            progress_update 100 "Conversion successful!"
+            notify-send 'AD5X conversion complete' \
+                "$(basename "$output") saved. Original moved to Trash."
+        else
+            notify-send 'AD5X conversion complete' \
+                "Saved $(basename "$output"), but could not trash the original."
+        fi
+    else
+        progress_close
+        kdialog --title "AD5X conversion failed" \
+            --error "Original preserved. Details: $log"
+
+        # The output did not exist before this operation; safe to delete on failure.
+        rm -f -- "$output"
+        notify-send -u critical 'AD5X conversion failed' \
+            "Original preserved. Details: $log"
+    fi
+    progress_close
+done

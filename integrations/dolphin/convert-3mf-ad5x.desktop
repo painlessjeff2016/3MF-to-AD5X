@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Service
+MimeType=model/3mf;application/vnd.ms-3mfdocument;
+Actions=convertAD5X;
+X-KDE-Priority=TopLevel
+
+[Desktop Action convertAD5X]
+Name=Convert to AD5X
+Icon=printer
+Exec=3mf-to-ad5x-dolphin %F

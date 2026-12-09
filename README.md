@@ -444,3 +444,15 @@ This is an unofficial community tool, not affiliated with Flashforge, Bambu Lab,
 **If this saved you time, drop a ⭐ on the repo!**
 
 </div>
+
+## KDE Dolphin integration
+
+Linux users running KDE Plasma can convert 3MF projects directly
+from Dolphin's right-click menu.
+
+Features include live conversion progress, optional OrcaSlicer
+process preset integration, HueForge safety validation and
+optional automatic trashing of original files.
+
+See the [Dolphin installation guide](integrations/dolphin/README.md)
+for dependencies, installation and configuration.
