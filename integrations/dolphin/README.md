@@ -69,7 +69,7 @@ with estimated stage weights.
 Closing the progress window does not cancel conversion.
 
 The installer targets KDE Frameworks 5.85 and newer.
-Qt 6 compatibility has not yet been tested.
+Progress dialog tested successfully on KDE Plasma 6.
 
 ## Uninstallation
 
